@@ -11,6 +11,8 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from .procflags import no_window
+
 FFMPEG_BIN = "ffmpeg"
 
 # Fixed frame size for normalisation — large enough to be efficient,
@@ -33,7 +35,8 @@ def compute_framemd5(path: Path) -> list[str]:
         "-",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600,
+                              **no_window())
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"framemd5 timed out on {path.name}")
     except FileNotFoundError:

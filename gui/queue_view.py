@@ -36,7 +36,9 @@ class QueueView(ctk.CTkFrame):
     def __init__(self, parent, **kwargs) -> None:
         super().__init__(parent, **kwargs)
         self._job_id_counter = 0
-        self._rows: dict[int, dict] = {}   # job_id → {iid, path, probe}
+        self._rows: dict[int, dict] = {}     # job_id → {iid, path, probe}
+        self._iid_to_id: dict[str, int] = {}  # reverse map; removal was O(n) per row
+        self._seen: set[Path] = set()         # resolved paths already queued
         self._build()
 
     def _build(self) -> None:
@@ -102,7 +104,8 @@ class QueueView(ctk.CTkFrame):
 
     # ── Public API ────────────────────────────────────────────────────────────
 
-    def add_files(self, validation_results: list[ValidationResult]) -> list[int]:
+    def add_files(self, validation_results: list[ValidationResult],
+                  source_root: Optional[Path] = None) -> list[int]:
         """
         Append validated files to the queue.  Only adds *valid* entries.
         Returns list of assigned job_ids.
@@ -111,8 +114,15 @@ class QueueView(ctk.CTkFrame):
         for vr in validation_results:
             if not vr.valid or vr.probe is None:
                 continue
-            if self._already_queued(vr.path):
+            # One resolve() per file, hashed. The old scan re-resolved every
+            # queued path for every incoming one — ~1M syscalls at 1000 files.
+            try:
+                key = vr.path.resolve()
+            except OSError:
+                key = vr.path
+            if key in self._seen:
                 continue
+            self._seen.add(key)
             job_id = self._job_id_counter
             self._job_id_counter += 1
             p = vr.probe
@@ -122,21 +132,31 @@ class QueueView(ctk.CTkFrame):
                 values=(job_id + 1, vr.path.name, p.format_key, dur, "Pending", ""),
                 tags=("pending",),
             )
-            self._rows[job_id] = {"iid": iid, "path": vr.path, "probe": p}
+            self._rows[job_id] = {"iid": iid, "path": vr.path, "probe": p,
+                                  "key": key, "root": source_root}
+            self._iid_to_id[iid] = job_id
             ids.append(job_id)
         return ids
 
     def remove_selected(self) -> None:
-        for iid in self._tree.selection():
-            job_id = self._iid_to_job_id(iid)
+        selection = self._tree.selection()
+        for iid in selection:
+            job_id = self._iid_to_id.pop(iid, None)
             if job_id is not None:
-                del self._rows[job_id]
-            self._tree.delete(iid)
+                row = self._rows.pop(job_id, None)
+                if row is not None:
+                    self._seen.discard(row["key"])
+        if selection:
+            self._tree.delete(*selection)
 
     def clear(self) -> None:
         self._tree.delete(*self._tree.get_children())
         self._rows.clear()
-        self._job_id_counter = 0
+        self._iid_to_id.clear()
+        self._seen.clear()
+        # The counter is deliberately NOT reset: results from a run still in
+        # flight are addressed by job_id, and recycling ids would apply them
+        # to whatever row took the number next.
 
     def all_job_ids(self) -> list[int]:
         return list(self._rows.keys())
@@ -148,6 +168,10 @@ class QueueView(ctk.CTkFrame):
     def get_probe(self, job_id: int) -> Optional[ProbeResult]:
         row = self._rows.get(job_id)
         return row["probe"] if row else None
+
+    def get_root(self, job_id: int) -> Optional[Path]:
+        row = self._rows.get(job_id)
+        return row["root"] if row else None
 
     def set_status(self, job_id: int, status: JobStatus, result: str = "") -> None:
         row = self._rows.get(job_id)
@@ -164,15 +188,6 @@ class QueueView(ctk.CTkFrame):
         return len(self._rows)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
-
-    def _already_queued(self, path: Path) -> bool:
-        return any(r["path"].resolve() == path.resolve() for r in self._rows.values())
-
-    def _iid_to_job_id(self, iid: str) -> Optional[int]:
-        for jid, row in self._rows.items():
-            if row["iid"] == iid:
-                return jid
-        return None
 
     def _get_bg(self) -> str:
         mode = ctk.get_appearance_mode()

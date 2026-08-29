@@ -23,7 +23,13 @@ class FormatSpec:
     # FFmpeg muxer/container; None → FFmpeg infers from extension.
     container: str | None = None
 
-    # PCM bit depths supported on output (empty → not selectable).
+    # Sample rates the encoder accepts. Empty → any standard rate.
+    # libopus rejects everything outside its own list outright.
+    supported_rates: tuple[int, ...] = ()
+
+    # PCM bit depths the encoder actually delivers (empty → not selectable).
+    # Only list depths verified to survive encoding: FFmpeg's flac and alac
+    # encoders both silently write 24-bit when asked for 32.
     bit_depths: tuple[int, ...] = ()
     default_bit_depth: int = 16
 
@@ -48,6 +54,12 @@ class FormatSpec:
     # True when a lower value means higher quality (e.g. MP3 -q:a 0 is best).
     quality_inverted: bool = False
 
+    # How cover art reaches this format:
+    #   ""         not supported by the container (WAV) or dropped by the muxer (AIFF)
+    #   "ffmpeg"   muxed as an attached_pic video stream during conversion
+    #   "mutagen"  written afterwards; FFmpeg cannot mux pictures into Ogg
+    cover_art: str = ""
+
 
 # ── Format catalogue ──────────────────────────────────────────────────────────
 
@@ -62,8 +74,9 @@ _CATALOGUE: list[FormatSpec] = [
         key="FLAC", label="FLAC", ext="flac",
         lossless=True, can_encode=True,
         codec="flac", container="flac",
-        bit_depths=(16, 24, 32), default_bit_depth=16,
+        bit_depths=(16, 24), default_bit_depth=16,
         has_compression=True, compression_min=0, compression_max=12, compression_default=5,
+        cover_art="ffmpeg",
     ),
     FormatSpec(
         key="APE", label="APE (Monkey's Audio)", ext="ape",
@@ -81,8 +94,9 @@ _CATALOGUE: list[FormatSpec] = [
         key="ALAC", label="ALAC (Apple Lossless)", ext="m4a",
         lossless=True, can_encode=True,
         codec="alac", container="ipod",
-        bit_depths=(16, 24, 32), default_bit_depth=16,
+        bit_depths=(16, 24), default_bit_depth=16,
         has_compression=True, compression_min=0, compression_max=2, compression_default=1,
+        cover_art="ffmpeg",
     ),
     FormatSpec(
         key="M4A", label="M4A (AAC)", ext="m4a",
@@ -94,6 +108,7 @@ _CATALOGUE: list[FormatSpec] = [
         has_quality=True,
         quality_label="VBR Quality (0.1 – 2.0)",
         quality_min=0.1, quality_max=2.0, quality_default=1.0, quality_step=0.1,
+        cover_art="ffmpeg",
     ),
     FormatSpec(
         key="MP3", label="MP3", ext="mp3",
@@ -106,6 +121,7 @@ _CATALOGUE: list[FormatSpec] = [
         quality_label="VBR Quality  (0 = best … 9 = worst)",
         quality_min=0, quality_max=9, quality_default=0, quality_step=1,
         quality_inverted=True,
+        cover_art="ffmpeg",
     ),
     FormatSpec(
         key="OGG", label="OGG (Vorbis)", ext="ogg",
@@ -117,14 +133,17 @@ _CATALOGUE: list[FormatSpec] = [
         has_quality=True,
         quality_label="VBR Quality  (−1 … 10)",
         quality_min=-1, quality_max=10, quality_default=5, quality_step=1,
+        cover_art="mutagen",
     ),
     FormatSpec(
         key="OPUS", label="Opus", ext="opus",
         lossless=False, can_encode=True,
         codec="libopus", container="opus",
+        supported_rates=(48_000, 24_000, 16_000, 12_000, 8_000),
         has_bitrate=True,
         bitrate_options=(16, 24, 32, 48, 64, 96, 128, 160, 192, 256, 320, 510),
         default_bitrate=128,
+        cover_art="mutagen",
     ),
 ]
 
@@ -142,9 +161,32 @@ for _spec in _CATALOGUE:
 for _alias in ("aif", "aifc"):
     _EXT_TO_KEYS[_alias] = _EXT_TO_KEYS.get("aiff", [])
 
+# Decode-only containers common in real libraries. FFmpeg reads all of
+# these; they were rejected at validation purely for not being listed.
+for _alias, _key in (
+    ("wv", "WAVPACK"), ("aac", "M4A"), ("m4b", "M4A"), ("oga", "OGG"),
+    ("mka", "MKA"), ("tta", "TTA"), ("caf", "WAV"), ("wma", "WMA"),
+    ("dsf", "DSF"), ("dff", "DFF"), ("shn", "SHN"), ("mpc", "MPC"),
+):
+    _EXT_TO_KEYS.setdefault(_alias, [_key])
+
 SUPPORTED_SOURCE_EXTENSIONS: frozenset[str] = frozenset(_EXT_TO_KEYS)
 
 
 def ext_to_format_keys(ext: str) -> list[str]:
     """Return format keys that match a file extension (without dot)."""
     return _EXT_TO_KEYS.get(ext.lower().lstrip("."), [])
+
+
+def resolve_sample_rate(spec: FormatSpec, requested: int) -> int:
+    """
+    Snap *requested* to a rate *spec*'s encoder will accept.
+
+    libopus errors out on anything outside its list rather than resampling,
+    so 44.1 kHz — the UI default — used to fail every Opus job. Picking the
+    nearest legal rate (preferring the higher one on a tie) keeps the request
+    honest instead of failing at encode time.
+    """
+    if not spec.supported_rates or requested in spec.supported_rates:
+        return requested
+    return min(spec.supported_rates, key=lambda r: (abs(r - requested), -r))
