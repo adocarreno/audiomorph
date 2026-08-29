@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 try:
+    from mutagen.apev2 import APEv2File
     from mutagen.flac import FLAC
     from mutagen.mp3 import MP3
     from mutagen.mp4 import MP4
@@ -85,21 +86,63 @@ def _strip_vorbis(audio, path: Path) -> tuple[bool, list[str]]:
 
 
 def _strip_id3(path: Path) -> tuple[bool, list[str]]:
+    """
+    Strip ReplayGain from an MP3.
+
+    It arrives three ways in the wild and all three must go, or the tool
+    reports success while players still apply gain:
+      - TXXX frames  (foobar2000, most taggers)
+      - RVA2 frames  (the ID3v2.4 relative-volume frame)
+      - APEv2 tags   (mp3gain) — a separate block mutagen.mp3 cannot even see
+    """
+    removed: list[str] = []
+
     audio = MP3(path)
-    if audio.tags is None:
-        return False, []
+    if audio.tags is not None:
+        to_remove = [
+            key for key in list(audio.tags.keys())
+            if (
+                key.startswith("TXXX:") and (
+                    "replaygain" in key.lower() or "r128" in key.lower()
+                )
+            ) or key.startswith("RVA2")
+        ]
+        for key in to_remove:
+            del audio.tags[key]
+        if to_remove:
+            audio.save()
+        removed += to_remove
+
+    removed += _strip_apev2(path)
+    return bool(removed), removed
+
+
+def _strip_apev2(path: Path) -> list[str]:
+    """Remove APEv2 ReplayGain keys (mp3gain writes these alongside ID3)."""
+    try:
+        audio = APEv2File(path)
+    except Exception:   # APENoHeaderError and anything else unreadable
+        return []
+
+    if audio is None or audio.tags is None:
+        return []
 
     to_remove = [
         key for key in list(audio.tags.keys())
-        if key.startswith("TXXX:") and (
-            "replaygain" in key.lower() or "r128" in key.lower()
-        )
+        if "replaygain" in key.lower()
+        or "mp3gain" in key.lower()
+        or key.lower().startswith("r128_")
     ]
+    if not to_remove:
+        return []
+
     for key in to_remove:
         del audio.tags[key]
-    if to_remove:
+    try:
         audio.save()
-    return bool(to_remove), to_remove
+    except Exception:
+        return []
+    return [f"APEv2:{k}" for k in to_remove]
 
 
 def _strip_mp4(path: Path) -> tuple[bool, list[str]]:

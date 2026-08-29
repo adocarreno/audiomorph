@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from .procflags import no_window
 from .formats import SUPPORTED_SOURCE_EXTENSIONS
 
 FFPROBE_BIN = "ffprobe"
@@ -23,6 +24,9 @@ class ProbeResult:
     bit_depth: int       # 0 if lossy / unknown
     channels: int
     bit_rate_kbps: int   # 0 if unknown
+    has_cover_art: bool = False   # source carries an attached_pic stream
+    audio_index: int = 0          # position among the file's audio streams
+    audio_stream_count: int = 1
 
 
 @dataclass
@@ -53,7 +57,8 @@ def probe_file(path: Path) -> ProbeResult:
     ]
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                              **no_window())
     except FileNotFoundError:
         raise RuntimeError("ffprobe not found in PATH")
     except subprocess.TimeoutExpired:
@@ -71,9 +76,20 @@ def probe_file(path: Path) -> ProbeResult:
     streams = data.get("streams", [])
     fmt = data.get("format", {})
 
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    if audio is None:
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    if not audio_streams:
         raise RuntimeError("No audio stream found")
+
+    # Prefer the stream the container marks as default (video rips put the main
+    # mix there and commentary tracks after it); otherwise the first. The whole
+    # ProbeResult then describes the stream that will actually be converted, so
+    # what the queue displays matches what comes out.
+    audio_index = next(
+        (i for i, st in enumerate(audio_streams)
+         if (st.get("disposition") or {}).get("default") == 1),
+        0,
+    )
+    audio = audio_streams[audio_index]
 
     codec_name: str = audio.get("codec_name", "unknown")
 
@@ -110,6 +126,12 @@ def probe_file(path: Path) -> ProbeResult:
     except (ValueError, TypeError):
         bit_rate_kbps = 0
 
+    has_cover_art = any(
+        s.get("codec_type") == "video"
+        and (s.get("disposition") or {}).get("attached_pic") == 1
+        for s in streams
+    )
+
     format_key = _codec_to_format_key(codec_name, path.suffix.lower())
 
     return ProbeResult(
@@ -121,29 +143,33 @@ def probe_file(path: Path) -> ProbeResult:
         bit_depth=bit_depth,
         channels=channels,
         bit_rate_kbps=bit_rate_kbps,
+        has_cover_art=has_cover_art,
+        audio_index=audio_index,
+        audio_stream_count=len(audio_streams),
     )
 
 
+def validate_one(path: Path) -> ValidationResult:
+    """
+    Validate a single path. Never raises — failures come back as a
+    ValidationResult with valid=False and a human-readable reason, so a
+    thread pool can map over it without losing files to an exception.
+    """
+    ext = path.suffix.lower().lstrip(".")
+    if ext not in SUPPORTED_SOURCE_EXTENSIONS:
+        return ValidationResult(
+            path=path, valid=False,
+            reason=f"Unsupported extension '{path.suffix}'",
+        )
+    try:
+        return ValidationResult(path=path, valid=True, probe=probe_file(path))
+    except Exception as exc:
+        return ValidationResult(path=path, valid=False, reason=str(exc))
+
+
 def validate_files(paths: list[Path]) -> list[ValidationResult]:
-    """
-    Run pre-flight validation on each path.
-    Returns one ValidationResult per path, valid=False with a reason for any failure.
-    """
-    results: list[ValidationResult] = []
-    for path in paths:
-        ext = path.suffix.lower().lstrip(".")
-        if ext not in SUPPORTED_SOURCE_EXTENSIONS:
-            results.append(ValidationResult(
-                path=path, valid=False,
-                reason=f"Unsupported extension '{path.suffix}'",
-            ))
-            continue
-        try:
-            probe = probe_file(path)
-            results.append(ValidationResult(path=path, valid=True, probe=probe))
-        except RuntimeError as exc:
-            results.append(ValidationResult(path=path, valid=False, reason=str(exc)))
-    return results
+    """Serial validation. Kept for CLI/tests; the GUI uses validate_one in a pool."""
+    return [validate_one(p) for p in paths]
 
 
 # ── Internal helpers ──────────────────────────────────────────────────────────

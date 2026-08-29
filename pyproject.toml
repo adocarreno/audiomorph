@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "audiomorph"
+version = "0.2.0"
+description = "Cross-platform audio transcoder with bit-perfect verification"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+
+dependencies = [
+    "customtkinter>=5.2.0",
+    "mutagen>=1.47.0",
+]
+
+[project.scripts]
+audiomorph = "audiomorph.__main__:main"
+
+[tool.setuptools]
+packages = ["audiomorph", "audiomorph.engine", "audiomorph.gui", "audiomorph.concurrency"]
+package-dir = { audiomorph = "." }

@@ -13,9 +13,17 @@ from typing import Callable, Optional
 
 import customtkinter as ctk
 
+from . import settings
 from audiomorph.engine.formats import (
-    DEST_FORMATS, FormatSpec, STANDARD_SAMPLE_RATES,
+    DEST_FORMATS, FormatSpec, STANDARD_SAMPLE_RATES, resolve_sample_rate,
 )
+
+# The segmented button compares by label, so these strings are the single
+# source of truth. Seeding the variable with anything else (it used to be
+# "cbr") matches neither segment, leaving both getters returning None and
+# the encoder silently falling back to the format default bitrate.
+_MODE_CBR = "CBR Bitrate"
+_MODE_VBR = "VBR Quality"
 
 
 class ControlsPanel(ctk.CTkScrollableFrame):
@@ -28,6 +36,7 @@ class ControlsPanel(ctk.CTkScrollableFrame):
 
         self._build()
         self._refresh_controls()
+        self._restore(settings.load())
 
     # ── Build ─────────────────────────────────────────────────────────────────
 
@@ -38,7 +47,12 @@ class ControlsPanel(ctk.CTkScrollableFrame):
         # ── Destination format ──
         ctk.CTkLabel(self, text="Destination Format", font=lbl_font).pack(anchor="w", **pad)
         dest_keys = list(DEST_FORMATS.keys())
-        self._fmt_var = tk.StringVar(value=dest_keys[0])
+        # Explicit label → key map. This used to be seeded with a *key* and
+        # resolved by comparing labels, which worked only because WAV's key and
+        # label happen to be identical; renaming a label or reordering the
+        # catalogue would have silently changed the destination format.
+        self._label_to_key = {DEST_FORMATS[k].label: k for k in dest_keys}
+        self._fmt_var = tk.StringVar(value=DEST_FORMATS[dest_keys[0]].label)
         self._fmt_menu = ctk.CTkOptionMenu(
             self, values=[DEST_FORMATS[k].label for k in dest_keys],
             variable=self._fmt_var,
@@ -100,10 +114,10 @@ class ControlsPanel(ctk.CTkScrollableFrame):
         self._mode_frame = ctk.CTkFrame(self, fg_color="transparent")
         self._mode_frame.pack(fill="x", **pad)
         ctk.CTkLabel(self._mode_frame, text="Encoding Mode", font=lbl_font).pack(anchor="w")
-        self._mode_var = tk.StringVar(value="cbr")
+        self._mode_var = tk.StringVar(value=_MODE_CBR)
         self._mode_seg = ctk.CTkSegmentedButton(
             self._mode_frame,
-            values=["CBR Bitrate", "VBR Quality"],
+            values=[_MODE_CBR, _MODE_VBR],
             variable=self._mode_var,
             command=self._on_mode_change,
         )
@@ -147,6 +161,32 @@ class ControlsPanel(ctk.CTkScrollableFrame):
         )
         self._bp_cb.pack(anchor="w")
 
+        self._art_var = tk.BooleanVar(value=True)
+        self._art_cb = ctk.CTkCheckBox(
+            self._bp_frame,
+            text="Include cover art",
+            variable=self._art_var,
+            command=self._on_change,
+        )
+        self._art_cb.pack(anchor="w", pady=(6, 0))
+        self._art_hint = ctk.CTkLabel(
+            self._bp_frame,
+            text="",
+            text_color=("gray50", "gray60"),
+            font=ctk.CTkFont(size=11),
+            justify="left",
+        )
+        self._art_hint.pack(anchor="w")
+
+        self._tree_var = tk.BooleanVar(value=True)
+        self._tree_cb = ctk.CTkCheckBox(
+            self._bp_frame,
+            text="Preserve folder structure",
+            variable=self._tree_var,
+            command=self._on_change,
+        )
+        self._tree_cb.pack(anchor="w", pady=(6, 0))
+
         self._sep()
 
         # ── Worker count ──
@@ -165,6 +205,67 @@ class ControlsPanel(ctk.CTkScrollableFrame):
             command=self._on_workers_change,
         )
         self._workers_slider.pack(fill="x", **pad)
+
+    # ── Persistence ───────────────────────────────────────────────────────────
+
+    def snapshot(self) -> dict:
+        """Current settings, for storing between sessions."""
+        return {
+            "format": self.get_dest_format_key(),
+            "bit_depth": self._bd_var.get(),
+            "sample_rate": self._sr_var.get(),
+            "mode": self._mode_var.get(),
+            "bitrate": self._br_var.get(),
+            "workers": int(self._workers_var.get()),
+            "verify_bit_perfect": bool(self._bp_var.get()),
+            "embed_cover_art": bool(self._art_var.get()),
+            "preserve_tree": bool(self._tree_var.get()),
+        }
+
+    def _restore(self, data: dict) -> None:
+        """Apply stored settings, ignoring anything stale or invalid."""
+        if not data:
+            return
+
+        key = data.get("format")
+        if key in DEST_FORMATS:
+            self._fmt_var.set(DEST_FORMATS[key].label)
+            self._refresh_controls()          # rebuilds the dependent menus
+
+        spec = self._current_spec()
+        depth = data.get("bit_depth")
+        if spec and depth and int(depth) in spec.bit_depths:
+            self._bd_var.set(str(depth))
+
+        rate = data.get("sample_rate")
+        if spec and rate:
+            allowed = spec.supported_rates or STANDARD_SAMPLE_RATES
+            if int(rate) in allowed:
+                self._sr_var.set(str(rate))
+
+        mode = data.get("mode")
+        if mode in (_MODE_CBR, _MODE_VBR):
+            self._mode_var.set(mode)
+            self._mode_seg.set(mode)
+            self._refresh_lossy_mode()
+
+        bitrate = data.get("bitrate")
+        if spec and bitrate and int(bitrate) in spec.bitrate_options:
+            self._br_var.set(str(bitrate))
+
+        for field, var in (("verify_bit_perfect", self._bp_var),
+                           ("embed_cover_art", self._art_var),
+                           ("preserve_tree", self._tree_var)):
+            if isinstance(data.get(field), bool):
+                var.set(data[field])
+
+        workers = data.get("workers")
+        if isinstance(workers, int) and 1 <= workers <= 16:
+            self._workers_var.set(workers)
+            self._workers_hdr.configure(text=f"Workers: {workers}")
+
+        self._refresh_cover_art_state()
+        self._refresh_upsample_warning()
 
     def _sep(self) -> None:
         ctk.CTkFrame(self, height=1, fg_color=("gray70", "gray35")).pack(
@@ -244,7 +345,8 @@ class ControlsPanel(ctk.CTkScrollableFrame):
             self._show(self._mode_frame, spec.has_bitrate or spec.has_quality)
             # Opus has bitrate but no quality.
             if not spec.has_quality:
-                self._mode_var.set("cbr")
+                self._mode_var.set(_MODE_CBR)
+                self._mode_seg.set(_MODE_CBR)
                 self._mode_seg.configure(state="disabled")
             else:
                 self._mode_seg.configure(state="normal")
@@ -272,13 +374,47 @@ class ControlsPanel(ctk.CTkScrollableFrame):
 
             self._refresh_lossy_mode()
 
+        self._refresh_sample_rates()
+        self._refresh_cover_art_state()
         self._refresh_upsample_warning()
+
+    def _refresh_sample_rates(self) -> None:
+        """Offer only rates this encoder accepts; snap an illegal carry-over."""
+        spec = self._current_spec()
+        if spec is None:
+            return
+        rates = spec.supported_rates or STANDARD_SAMPLE_RATES
+        self._sr_menu.configure(values=[str(r) for r in sorted(rates)])
+        try:
+            current = int(self._sr_var.get())
+        except ValueError:
+            current = spec.default_bit_depth and 44_100 or 44_100
+        snapped = resolve_sample_rate(spec, current)
+        if snapped != current:
+            self._sr_var.set(str(snapped))
+
+    def _refresh_cover_art_state(self) -> None:
+        spec = self._current_spec()
+        if spec is None:
+            return
+        # Every format does *something* with art, so the control always applies:
+        # embeddable formats carry it inside the file, the rest get a copy of
+        # the image alongside the output.
+        self._art_cb.configure(state="normal")
+        if spec.cover_art:
+            self._art_hint.configure(
+                text="Embedded from the file's own art, else\n"
+                     "cover/folder/front image in its folder")
+        else:
+            self._art_hint.configure(
+                text=f"{spec.label} cannot embed art — the image is\n"
+                     f"copied into the output folder instead")
 
     def _refresh_lossy_mode(self) -> None:
         spec = self._current_spec()
         if spec is None or spec.lossless:
             return
-        cbr_mode = (self._mode_var.get() == "CBR Bitrate")
+        cbr_mode = (self._mode_var.get() == _MODE_CBR)
         self._show(self._br_frame, cbr_mode and spec.has_bitrate)
         self._show(self._q_frame, (not cbr_mode) and spec.has_quality)
 
@@ -305,11 +441,7 @@ class ControlsPanel(ctk.CTkScrollableFrame):
     # ── Public getters ────────────────────────────────────────────────────────
 
     def get_dest_format_key(self) -> str:
-        label = self._fmt_var.get()
-        for k in self._dest_keys:
-            if DEST_FORMATS[k].label == label:
-                return k
-        return self._dest_keys[0]
+        return self._label_to_key.get(self._fmt_var.get(), self._dest_keys[0])
 
     def get_bit_depth(self) -> int:
         try:
@@ -331,7 +463,7 @@ class ControlsPanel(ctk.CTkScrollableFrame):
 
     def get_bitrate_kbps(self) -> Optional[int]:
         spec = self._current_spec()
-        if spec and spec.has_bitrate and self._mode_var.get() == "CBR Bitrate":
+        if spec and spec.has_bitrate and self._mode_var.get() == _MODE_CBR:
             try:
                 return int(self._br_var.get())
             except ValueError:
@@ -340,12 +472,18 @@ class ControlsPanel(ctk.CTkScrollableFrame):
 
     def get_quality(self) -> Optional[float]:
         spec = self._current_spec()
-        if spec and spec.has_quality and self._mode_var.get() == "VBR Quality":
+        if spec and spec.has_quality and self._mode_var.get() == _MODE_VBR:
             return float(self._q_slider.get())
         return None
 
     def get_verify_bit_perfect(self) -> bool:
         return bool(self._bp_var.get())
+
+    def get_embed_cover_art(self) -> bool:
+        return bool(self._art_var.get())
+
+    def get_preserve_tree(self) -> bool:
+        return bool(self._tree_var.get())
 
     def get_workers(self) -> int:
         return max(1, int(self._workers_var.get()))

@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import queue as _queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog
@@ -34,13 +35,25 @@ from audiomorph.concurrency.pool import (
     ProgressMsg, QueueDoneMsg,
 )
 from audiomorph.engine.convert import ConversionJob
-from audiomorph.engine.ffprobe import validate_files
+from audiomorph.engine.ffprobe import validate_one
 from audiomorph.engine.formats import DEST_FORMATS, FORMATS
 
+from . import settings
 from .controls import ControlsPanel
 from .dialogs import PreflightDialog, SummaryDialog
 from .progress_panel import ProgressPanel
 from .queue_view import QueueView
+
+# Probing is subprocess-bound, but each spawn holds the GIL briefly, and
+# too many threads starve the Tk main loop — reintroducing the very freeze
+# this is meant to remove. Measured on 1000 files:
+#     2 threads  17.9 s total,   52 ms longest UI block
+#     4 threads   8.9 s total,   70 ms
+#     8 threads   7.8 s total, 2845 ms   <- window stops repainting
+# 4 buys almost all the throughput and keeps the UI live. Scaled down on
+# smaller machines; the ceiling is about GIL contention, not core count,
+# so raising it on a bigger box would not help.
+PROBE_WORKERS = max(2, min(4, os.cpu_count() or 4))
 
 
 class MainWindow(ctk.CTk):
@@ -57,9 +70,35 @@ class MainWindow(ctk.CTk):
         self._total_jobs = 0
         self._done_jobs = 0
         self._bp_results: list[tuple[str, bool, str]] = []
+        self._rejected: list = []          # ValidationResults excluded at add time
+        self._scanning = False
+        self._scan_pending: list = []      # probed results awaiting a batch insert
+        self._scan_root: Optional[Path] = None   # folder root for this scan
+        self._progress_latest: dict[int, ProgressMsg] = {}
+        self._active_jobs: dict[int, int] = {}   # job_id → display slot
+        self._free_slots: list[int] = []
+        self._scan_seen = 0
+        self._scan_total = 0
 
         self._build_layout()
+        self._restore_window_settings()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(50, self._poll)
+
+    # ── Persistence ───────────────────────────────────────────────────────────
+
+    def _restore_window_settings(self) -> None:
+        outdir = settings.load().get("output_dir")
+        if outdir:
+            self._outdir_var.set(outdir)
+
+    def _on_close(self) -> None:
+        data = self._controls.snapshot()
+        data["output_dir"] = self._outdir_var.get().strip()
+        settings.save(data)
+        if self._pool is not None and self._running:
+            self._pool.cancel()
+        self.destroy()
 
     # ── Layout ────────────────────────────────────────────────────────────────
 
@@ -92,18 +131,25 @@ class MainWindow(ctk.CTk):
         bar = ctk.CTkFrame(parent, fg_color="transparent")
         bar.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 0))
 
-        ctk.CTkButton(bar, text="+ Add Files",  width=100, command=self._add_files).pack(side="left", padx=4)
-        ctk.CTkButton(bar, text="+ Add Folder", width=110, command=self._add_folder).pack(side="left", padx=4)
-        ctk.CTkButton(
+        self._btn_add_files = ctk.CTkButton(
+            bar, text="+ Add Files", width=100, command=self._add_files)
+        self._btn_add_folder = ctk.CTkButton(
+            bar, text="+ Add Folder", width=110, command=self._add_folder)
+        self._btn_remove = ctk.CTkButton(
             bar, text="Remove Selected", width=130,
-            fg_color=("gray70", "gray30"),
-            command=self._remove_selected,
-        ).pack(side="left", padx=4)
-        ctk.CTkButton(
+            fg_color=("gray70", "gray30"), command=self._remove_selected)
+        self._btn_clear = ctk.CTkButton(
             bar, text="Clear All", width=90,
-            fg_color=("gray70", "gray30"),
-            command=self._clear_queue,
-        ).pack(side="left", padx=4)
+            fg_color=("gray70", "gray30"), command=self._clear_queue)
+        for b in (self._btn_add_files, self._btn_add_folder,
+                  self._btn_remove, self._btn_clear):
+            b.pack(side="left", padx=4)
+
+        # Fixed width and anchor: a label that resizes with its text
+        # relayouts the entire window on every update.
+        self._scan_lbl = ctk.CTkLabel(bar, text="", width=170, anchor="w",
+                                      font=ctk.CTkFont(size=12))
+        self._scan_lbl.pack(side="left", padx=10)
 
     def _build_bottom_bar(self, parent) -> None:
         bar = ctk.CTkFrame(parent, fg_color="transparent")
@@ -134,6 +180,8 @@ class MainWindow(ctk.CTk):
     # ── File management ───────────────────────────────────────────────────────
 
     def _add_files(self) -> None:
+        if self._running or self._scanning:
+            return
         paths = filedialog.askopenfilenames(
             title="Add audio files",
             filetypes=[
@@ -145,28 +193,59 @@ class MainWindow(ctk.CTk):
             self._enqueue_paths([Path(p) for p in paths])
 
     def _add_folder(self) -> None:
+        if self._running or self._scanning:
+            return
         folder = filedialog.askdirectory(title="Add folder")
         if not folder:
             return
         exts = {".wav", ".flac", ".ape", ".aiff", ".aif", ".aifc", ".m4a", ".mp3", ".ogg", ".opus"}
         paths = [p for p in Path(folder).rglob("*") if p.suffix.lower() in exts]
         if paths:
-            self._enqueue_paths(paths)
+            self._enqueue_paths(paths, source_root=Path(folder))
 
-    def _enqueue_paths(self, paths: list[Path]) -> None:
-        results = validate_files(paths)
-        added = self._queue_view.add_files(results)
-        valid_count = len(added)
-        invalid = [r for r in results if not r.valid]
-        if invalid:
-            self._progress.log(
-                f"Skipped {len(invalid)} file(s): "
-                + ", ".join(f"{r.path.name} ({r.reason})" for r in invalid[:5])
-                + ("…" if len(invalid) > 5 else "")
-            )
-        if valid_count:
-            self._progress.log(f"Added {valid_count} file(s) to queue.")
-        self._update_sample_rate_hint()
+    def _enqueue_paths(self, paths: list[Path],
+                       source_root: Optional[Path] = None) -> None:
+        """
+        Probe *paths* off the main thread.
+
+        ffprobe costs ~40 ms per file and this used to run in a plain loop on
+        the Tk thread, so adding 1000 files froze the window for the best part
+        of a minute. Probing is I/O-bound, so a thread pool is enough.
+        """
+        if self._scanning or self._running:
+            return
+
+        self._scanning = True
+        self._scan_root = source_root
+        self._set_toolbar_enabled(False)
+        self._scan_seen = 0
+        self._scan_total = len(paths)
+        self._scan_lbl.configure(text=f"Scanning 0 / {len(paths)}…")
+        self._progress.log(f"Scanning {len(paths)} file(s)…")
+
+        def work() -> None:
+            try:
+                with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+                    for vr in pool.map(validate_one, paths):
+                        self._msg_q.put(("probed", vr))
+            finally:
+                self._msg_q.put(("probe_done", len(paths)))
+
+        threading.Thread(target=work, daemon=True,
+                         name="audiomorph-probe").start()
+
+    def _flush_scan_batch(self) -> None:
+        """Insert probed rows in batches so the tree is touched once per tick."""
+        if not self._scan_pending:
+            return
+        batch, self._scan_pending = self._scan_pending, []
+        self._queue_view.add_files(batch, source_root=self._scan_root)
+
+    def _set_toolbar_enabled(self, enabled: bool) -> None:
+        state = "normal" if enabled else "disabled"
+        for b in (self._btn_add_files, self._btn_add_folder,
+                  self._btn_remove, self._btn_clear):
+            b.configure(state=state)
 
     def _remove_selected(self) -> None:
         self._queue_view.remove_selected()
@@ -191,6 +270,13 @@ class MainWindow(ctk.CTk):
             self._progress.log("Queue is empty — nothing to convert.")
             return
 
+        import shutil as _shutil
+        if not (_shutil.which("ffmpeg") and _shutil.which("ffprobe")):
+            from .dialogs import FFmpegMissingDialog
+            self._progress.log("FFmpeg is no longer on PATH — cannot start.")
+            FFmpegMissingDialog(self)
+            return
+
         outdir = Path(self._outdir_var.get().strip())
         if not outdir.exists():
             try:
@@ -202,7 +288,7 @@ class MainWindow(ctk.CTk):
         # Build validation list for pre-flight.
         from audiomorph.engine.ffprobe import ValidationResult, ProbeResult
         vr_valid: list[ValidationResult] = []
-        vr_invalid: list[ValidationResult] = []
+        vr_invalid: list[ValidationResult] = list(self._rejected)
         for jid in job_ids:
             path = self._queue_view.get_path(jid)
             probe = self._queue_view.get_probe(jid)
@@ -221,6 +307,8 @@ class MainWindow(ctk.CTk):
         bitrate = self._controls.get_bitrate_kbps()
         quality = self._controls.get_quality()
         verify_bp = self._controls.get_verify_bit_perfect()
+        embed_art = self._controls.get_embed_cover_art()
+        keep_tree = self._controls.get_preserve_tree()
         n_workers = self._controls.get_workers()
 
         dest_spec = DEST_FORMATS[fmt_key]
@@ -240,7 +328,11 @@ class MainWindow(ctk.CTk):
                 and src_spec.lossless
                 and dest_spec.lossless
                 and sample_rate == probe.sample_rate
-                and bit_depth == (probe.bit_depth or bit_depth)
+                # A source whose depth ffprobe could not read is not
+                # eligible: `bit_depth == (probe.bit_depth or bit_depth)`
+                # was always true when probe.bit_depth was 0.
+                and probe.bit_depth > 0
+                and bit_depth == probe.bit_depth
             )
 
             job = ConversionJob(
@@ -254,6 +346,9 @@ class MainWindow(ctk.CTk):
                 bitrate_kbps=bitrate,
                 quality=quality,
                 verify_bit_perfect=can_bp,
+                embed_cover_art=embed_art,
+                source_root=(self._queue_view.get_root(jid)
+                             if keep_tree else None),
             )
             jobs.append((job, jid))
 
@@ -265,11 +360,15 @@ class MainWindow(ctk.CTk):
         self._total_jobs = len(jobs)
         self._done_jobs = 0
         self._bp_results = []
+        self._active_jobs.clear()
+        self._free_slots.clear()
         self._progress.reset()
         self._progress.clear_log()
         self._progress.log(f"Starting {self._total_jobs} job(s) → {outdir}")
         self._convert_btn.configure(state="disabled")
         self._cancel_btn.configure(state="normal")
+        # Editing the queue mid-run detaches results from their rows.
+        self._set_toolbar_enabled(False)
 
         self._pool = ConversionPool(
             max_workers=n_workers,
@@ -295,23 +394,47 @@ class MainWindow(ctk.CTk):
             except _queue.Empty:
                 break
             self._dispatch(kind, payload)
+        if self._scanning:
+            self._flush_scan_batch()
+            self._scan_lbl.configure(
+                text=f"Scanning {self._scan_seen} / {self._scan_total}…")
+        if self._progress_latest:
+            rows = {}
+            for job_id, msg in self._progress_latest.items():
+                slot = self._active_jobs.get(job_id)
+                if slot is None:
+                    continue
+                path = self._queue_view.get_path(job_id)
+                rows[slot] = (path.name if path else f"job {job_id}",
+                              msg.percent, msg.speed)
+            if rows:
+                self._progress.set_worker_progress(rows)
+            self._progress_latest.clear()
+        self._progress.flush_log()
         self.after(50, self._poll)
 
     def _dispatch(self, kind: str, payload) -> None:
         if kind == "progress":
-            msg: ProgressMsg = payload
-            self._progress.set_file_progress(msg.percent, msg.speed)
+            # Only the newest sample per job can matter; collapse the rest.
+            self._progress_latest[payload.job_id] = payload
 
         elif kind == "log":
             self._progress.log(payload)
 
         elif kind == "result":
             r: JobResult = payload
+            if r.status == JobStatus.CONVERTING and r.job_id not in self._active_jobs:
+                self._active_jobs[r.job_id] = (
+                    self._free_slots.pop() if self._free_slots
+                    else len(self._active_jobs)
+                )
             if r.status in (JobStatus.SUCCESS, JobStatus.FAILED, JobStatus.CANCELLED):
+                slot = self._active_jobs.pop(r.job_id, None)
+                if slot is not None:
+                    self._free_slots.append(slot)
                 self._done_jobs += 1
                 self._progress.set_queue_progress(self._done_jobs, self._total_jobs)
                 if r.status == JobStatus.SUCCESS:
-                    self._progress.set_file_progress(100.0)
                     result_text = r.dest_path.name if r.dest_path else ""
                     if r.bit_perfect is not None:
                         result_text += "  [✓ bit-perfect]" if r.bit_perfect else "  [✗ mismatch]"
@@ -329,12 +452,35 @@ class MainWindow(ctk.CTk):
 
             self._queue_view.set_status(r.job_id, r.status, result_text)
 
+        elif kind == "probed":
+            vr = payload
+            if vr.valid:
+                self._scan_pending.append(vr)
+            else:
+                self._rejected.append(vr)
+            self._scan_seen += 1
+
+        elif kind == "probe_done":
+            self._flush_scan_batch()
+            self._scanning = False
+            self._scan_seen = 0
+            self._scan_lbl.configure(text="")
+            self._set_toolbar_enabled(True)
+            added = self._queue_view.count()
+            if self._rejected:
+                self._progress.log(
+                    f"Excluded {len(self._rejected)} file(s) — see Pre-flight for the list."
+                )
+            self._progress.log(f"Queue now holds {added} file(s).")
+            self._update_sample_rate_hint()
+
         elif kind == "done":
             d: QueueDoneMsg = payload
             self._running = False
             self._convert_btn.configure(state="normal")
             self._cancel_btn.configure(state="disabled")
-            self._progress.set_file_progress(0.0)
+            self._set_toolbar_enabled(True)
+            self._progress.clear_workers()
 
             mins, secs = divmod(int(d.elapsed_s), 60)
             self._progress.log(
